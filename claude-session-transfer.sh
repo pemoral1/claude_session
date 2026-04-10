@@ -150,6 +150,10 @@ check_remote_claude() {
     info "Checking Claude Code installation on remote..."
 
     REMOTE_CLAUDE_STATUS="$(ssh "$SSH_ALIAS" bash -s <<'REMOTESCRIPT'
+# Source nvm if available (claude may be installed via npm/nvm)
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+
 # Check if claude is installed
 CLAUDE_BIN=""
 for p in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "/usr/local/bin/claude"; do
@@ -364,6 +368,10 @@ verify_remote() {
 
     local result
     result="$(ssh "$SSH_ALIAS" bash -s <<'REMOTESCRIPT'
+# Source nvm if available (claude may be installed via npm/nvm)
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+
 # Find claude binary
 CLAUDE_BIN=""
 for p in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "/usr/local/bin/claude"; do
@@ -374,13 +382,6 @@ for p in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "/usr/local/bin/
 done
 [[ -z "$CLAUDE_BIN" ]] && CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
 [[ -z "$CLAUDE_BIN" ]] && { echo "CLAUDE_NOT_FOUND"; exit 1; }
-
-# Source nvm if needed
-if [[ ! -x "$CLAUDE_BIN" ]] || ! "$CLAUDE_BIN" --version &>/dev/null; then
-    export NVM_DIR="$HOME/.nvm"
-    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-    CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
-fi
 
 AUTH="$("$CLAUDE_BIN" auth status 2>/dev/null || echo "{}")"
 echo "$AUTH"
