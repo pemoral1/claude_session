@@ -301,8 +301,16 @@ mkdir -p "$HOME/.local/share/keyrings"
 
 # Add D-Bus + gnome-keyring auto-start to .bashrc for future SSH sessions
 MARKER="# claude-session-keyring-autostart"
-if ! grep -q "$MARKER" "$HOME/.bashrc" 2>/dev/null; then
-    cat >> "$HOME/.bashrc" << 'PROFILE'
+BASHRC="$HOME/.bashrc"
+
+# Remove old version if present (may have buggy echo -n "")
+if grep -q "$MARKER" "$BASHRC" 2>/dev/null; then
+    sed -i "/$MARKER/,/^fi$/d" "$BASHRC"
+    # Clean up any leftover blank lines
+    sed -i '/^$/N;/^\n$/d' "$BASHRC"
+fi
+
+cat >> "$BASHRC" << 'PROFILE'
 
 # claude-session-keyring-autostart
 # Auto-start D-Bus and gnome-keyring for Claude Code credential access
@@ -310,13 +318,10 @@ if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && command -v dbus-launch >/dev/null 2>&1;
     eval $(dbus-launch --sh-syntax)
 fi
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-    eval $(echo -n "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null) || true
+    eval $(echo "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null) || true
 fi
 PROFILE
-    echo "[OK] Added keyring auto-start to ~/.bashrc"
-else
-    echo "[OK] Keyring auto-start already configured in ~/.bashrc"
-fi
+echo "[OK] Configured keyring auto-start in ~/.bashrc"
 REMOTESCRIPT
 
     ok "Remote keyring infrastructure ready."
@@ -337,14 +342,17 @@ set -e
 
 CREDS="$1"
 
-# Start D-Bus session
-if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-    eval "$(dbus-launch --sh-syntax)"
-    export DBUS_SESSION_BUS_ADDRESS
-fi
+# Kill any existing gnome-keyring-daemon to ensure clean keyring creation
+pkill -u "$(whoami)" -f gnome-keyring-daemon 2>/dev/null || true
 
-# Start and unlock gnome-keyring with empty password
-eval "$(echo -n "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || {
+# Start fresh D-Bus session
+eval "$(dbus-launch --sh-syntax)"
+export DBUS_SESSION_BUS_ADDRESS
+
+# Start gnome-keyring-daemon and create/unlock the login keyring.
+# "echo ''" sends a newline which gnome-keyring reads as an empty password.
+# This creates the "login" keyring on first run if it doesn't exist.
+eval "$(echo "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || {
     echo "[ERROR] Failed to start gnome-keyring-daemon"
     exit 1
 }
@@ -388,7 +396,7 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v dbus-launch >/dev/null
     export DBUS_SESSION_BUS_ADDRESS
 fi
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-    eval "$(echo -n "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || true
+    eval "$(echo "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || true
 fi
 
 # Find claude binary
