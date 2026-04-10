@@ -277,6 +277,7 @@ NEED_INSTALL=()
 command -v secret-tool &>/dev/null || NEED_INSTALL+=(libsecret-tools)
 command -v gnome-keyring-daemon &>/dev/null || NEED_INSTALL+=(gnome-keyring)
 command -v dbus-launch &>/dev/null || NEED_INSTALL+=(dbus-x11)
+python3 -c "import dbus" 2>/dev/null || NEED_INSTALL+=(python3-dbus)
 
 if [[ ${#NEED_INSTALL[@]} -gt 0 ]]; then
     echo "[INFO] Installing keyring dependencies: ${NEED_INSTALL[*]}"
@@ -318,7 +319,7 @@ if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && command -v dbus-launch >/dev/null 2>&1;
     eval $(dbus-launch --sh-syntax)
 fi
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-    eval $(echo "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null) || true
+    eval $(printf '\n' | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null) || true
 fi
 PROFILE
 echo "[OK] Configured keyring auto-start in ~/.bashrc"
@@ -331,33 +332,69 @@ REMOTESCRIPT
 transfer_credentials() {
     info "Transferring credentials to remote..."
 
-    # Store credentials in gnome-keyring via secret-tool.
-    # We start a temporary D-Bus session and unlock the keyring with an
-    # empty password so secret-tool can write. The keyring data persists
-    # on disk (~/.local/share/keyrings/) and is available in future
-    # sessions as long as dbus + gnome-keyring-daemon are started (which
-    # we configure in .bashrc via setup_remote_keyring).
     ssh "$SSH_ALIAS" bash -s -- "$CREDENTIALS" <<'REMOTESCRIPT'
 set -e
 
 CREDS="$1"
 
-# Kill any existing gnome-keyring-daemon to ensure clean keyring creation
+# --- Phase 1: Start D-Bus + gnome-keyring-daemon ---
+# Kill any existing daemon for a clean start
 pkill -u "$(whoami)" -f gnome-keyring-daemon 2>/dev/null || true
+sleep 0.5
 
 # Start fresh D-Bus session
 eval "$(dbus-launch --sh-syntax)"
 export DBUS_SESSION_BUS_ADDRESS
 
-# Start gnome-keyring-daemon and create/unlock the login keyring.
-# "echo ''" sends a newline which gnome-keyring reads as an empty password.
-# This creates the "login" keyring on first run if it doesn't exist.
-eval "$(echo "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || {
-    echo "[ERROR] Failed to start gnome-keyring-daemon"
-    exit 1
-}
+# Start gnome-keyring-daemon and try to create/unlock the login keyring
+eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null)" || true
 
-# Store credentials via secret-tool
+# --- Phase 2: Ensure the "login" collection exists ---
+# Test if secret-tool can write (i.e., the collection exists)
+if echo "probe" | secret-tool store --label="probe" service "probe" account "probe" 2>/dev/null; then
+    secret-tool clear service "probe" 2>/dev/null || true
+    echo "[OK] Keyring collection ready"
+else
+    echo "[INFO] Login collection missing, creating via D-Bus..."
+
+    # Clean stale keyring state and restart daemon
+    pkill -u "$(whoami)" -f gnome-keyring-daemon 2>/dev/null || true
+    sleep 0.5
+    rm -f "$HOME/.local/share/keyrings"/login.keyring
+    rm -f "$HOME/.local/share/keyrings"/default
+    mkdir -p "$HOME/.local/share/keyrings"
+
+    eval "$(printf '\n' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null)" || true
+
+    # If still no collection, create it explicitly via Python + D-Bus
+    if ! echo "probe" | secret-tool store --label="probe" service "probe" account "probe" 2>/dev/null; then
+        python3 -c "
+import dbus, time
+bus = dbus.SessionBus()
+svc = dbus.Interface(
+    bus.get_object('org.freedesktop.secrets', '/org/freedesktop/secrets'),
+    'org.freedesktop.Secret.Service')
+props = dbus.Dictionary({
+    'org.freedesktop.Secret.Collection.Label': dbus.String('Login', variant_level=1)
+}, signature='sv')
+path, prompt = svc.CreateCollection(props, 'login')
+if str(prompt) != '/':
+    pi = dbus.Interface(
+        bus.get_object('org.freedesktop.secrets', prompt),
+        'org.freedesktop.Secret.Prompt')
+    pi.Prompt('')
+    time.sleep(1)
+# Verify
+path = svc.ReadAlias('default')
+assert path != '/', 'Failed to create collection'
+print('[OK] Collection created via D-Bus')
+" || { echo "[ERROR] Failed to create keyring collection"; exit 1; }
+    else
+        secret-tool clear service "probe" 2>/dev/null || true
+    fi
+fi
+
+# --- Phase 3: Store the credentials ---
 echo "$CREDS" | secret-tool store \
     --label="Claude Code-credentials" \
     service "Claude Code-credentials" \
@@ -368,7 +405,7 @@ echo "$CREDS" | secret-tool store \
 
 echo "[OK] Credentials stored in gnome-keyring via secret-tool"
 
-# Verify we can read them back
+# Verify read-back
 STORED="$(secret-tool lookup service "Claude Code-credentials" 2>/dev/null || true)"
 if [[ -n "$STORED" ]]; then
     echo "[OK] Credential read-back verified"
@@ -396,7 +433,7 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v dbus-launch >/dev/null
     export DBUS_SESSION_BUS_ADDRESS
 fi
 if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-    eval "$(echo "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || true
+    eval "$(printf '\n' | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || true
 fi
 
 # Find claude binary
