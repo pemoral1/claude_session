@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+#
+# claude-session-transfer.sh
+#
+# Transfers Claude Code OAuth session from local macOS machine to a remote
+# Linux server via SSH. Works for first-time setup and session renewal.
+#
+# Usage:
+#   ./claude-session-transfer.sh <ssh-alias>
+#   ./claude-session-transfer.sh <ssh-alias> --install  # also install Claude Code if missing
+#   ./claude-session-transfer.sh <ssh-alias> --check    # only check remote status
+#
+
+set -euo pipefail
+
+# --- Colors ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# --- Helpers ---
+info()  { echo -e "${BLUE}[INFO]${NC} $*"; }
+ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+die()   { err "$@"; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage: claude-session-transfer.sh <ssh-alias> [options]
+
+Transfer your local Claude Code OAuth session to a remote server via SSH.
+
+Arguments:
+  ssh-alias     SSH host alias (from ~/.ssh/config) or user@host
+
+Options:
+  --install     Install Claude Code on remote if not found
+  --check       Only check remote status (no transfer)
+  --force       Skip confirmation prompt
+  -h, --help    Show this help
+
+Examples:
+  claude-session-transfer.sh myserver
+  claude-session-transfer.sh myserver --install
+  claude-session-transfer.sh user@192.168.1.100 --install --force
+EOF
+    exit 0
+}
+
+# --- Parse args ---
+SSH_ALIAS=""
+DO_INSTALL=false
+CHECK_ONLY=false
+FORCE=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)    usage ;;
+        --install)    DO_INSTALL=true; shift ;;
+        --check)      CHECK_ONLY=true; shift ;;
+        --force)      FORCE=true; shift ;;
+        -*)           die "Unknown option: $1" ;;
+        *)
+            if [[ -z "$SSH_ALIAS" ]]; then
+                SSH_ALIAS="$1"
+            else
+                die "Unexpected argument: $1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+[[ -z "$SSH_ALIAS" ]] && die "Missing required argument: ssh-alias. Run with --help for usage."
+
+# --- Step 1: Extract local credentials ---
+extract_local_credentials() {
+    info "Extracting Claude Code credentials from local machine..."
+
+    local os_type
+    os_type="$(uname -s)"
+
+    case "$os_type" in
+        Darwin)
+            # macOS: extract from Keychain
+            local raw
+            raw="$(security find-generic-password -s "Claude Code-credentials" -g 2>&1)" || \
+                die "Failed to read credentials from macOS Keychain. Are you logged into Claude Code locally?"
+
+            CREDENTIALS="$(echo "$raw" | grep '^password:' | sed 's/^password: "//' | sed 's/"$//')"
+            [[ -z "$CREDENTIALS" ]] && die "Could not parse credentials from Keychain."
+            ;;
+        Linux)
+            # Linux: try secret-tool (libsecret)
+            if command -v secret-tool &>/dev/null; then
+                CREDENTIALS="$(secret-tool lookup service "Claude Code-credentials" 2>/dev/null)" || true
+            fi
+
+            if [[ -z "${CREDENTIALS:-}" ]]; then
+                die "Could not extract credentials on Linux. Ensure gnome-keyring or secret-tool is available."
+            fi
+            ;;
+        *)
+            die "Unsupported local OS: $os_type"
+            ;;
+    esac
+
+    # Validate it looks like JSON with OAuth data
+    if ! echo "$CREDENTIALS" | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'claudeAiOauth' in d" 2>/dev/null; then
+        die "Credentials do not contain expected OAuth data."
+    fi
+
+    ok "Local credentials extracted successfully."
+
+    # Show non-sensitive info
+    local email sub_type expires_at
+    email="$(echo "$CREDENTIALS" | python3 -c "import sys,json; print(json.load(sys.stdin).get('claudeAiOauth',{}).get('email','unknown'))" 2>/dev/null || echo "unknown")"
+    sub_type="$(echo "$CREDENTIALS" | python3 -c "import sys,json; print(json.load(sys.stdin).get('claudeAiOauth',{}).get('subscriptionType','unknown'))" 2>/dev/null || echo "unknown")"
+    expires_at="$(echo "$CREDENTIALS" | python3 -c "
+import sys,json,datetime
+ts = json.load(sys.stdin).get('claudeAiOauth',{}).get('expiresAt',0)
+if ts: print(datetime.datetime.fromtimestamp(ts/1000).strftime('%Y-%m-%d %H:%M:%S'))
+else: print('unknown')
+" 2>/dev/null || echo "unknown")"
+
+    info "  Subscription: ${sub_type}"
+    info "  Expires at:   ${expires_at}"
+}
+
+# --- Step 2: Check SSH connectivity ---
+check_ssh() {
+    info "Testing SSH connection to '${SSH_ALIAS}'..."
+
+    if ! ssh -o ConnectTimeout=10 -o BatchMode=yes "$SSH_ALIAS" "echo ok" &>/dev/null; then
+        die "Cannot connect to '${SSH_ALIAS}' via SSH. Check your SSH config and keys."
+    fi
+
+    ok "SSH connection successful."
+
+    REMOTE_USER="$(ssh "$SSH_ALIAS" "whoami")"
+    REMOTE_HOST="$(ssh "$SSH_ALIAS" "hostname")"
+    info "  Remote: ${REMOTE_USER}@${REMOTE_HOST}"
+}
+
+# --- Step 3: Check Claude Code on remote ---
+check_remote_claude() {
+    info "Checking Claude Code installation on remote..."
+
+    REMOTE_CLAUDE_STATUS="$(ssh "$SSH_ALIAS" bash -s <<'REMOTESCRIPT'
+# Check if claude is installed
+CLAUDE_BIN=""
+for p in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "/usr/local/bin/claude"; do
+    if [[ -x "$p" ]]; then
+        CLAUDE_BIN="$p"
+        break
+    fi
+done
+
+# Also check PATH
+if [[ -z "$CLAUDE_BIN" ]] && command -v claude &>/dev/null; then
+    CLAUDE_BIN="$(command -v claude)"
+fi
+
+if [[ -z "$CLAUDE_BIN" ]]; then
+    echo "NOT_INSTALLED"
+    exit 0
+fi
+
+# Get version
+VERSION="$("$CLAUDE_BIN" --version 2>/dev/null || echo "unknown")"
+
+# Check if already authenticated
+AUTH="$("$CLAUDE_BIN" auth status 2>/dev/null || echo "{}")"
+LOGGED_IN="$(echo "$AUTH" | python3 -c "import sys,json; print(json.load(sys.stdin).get('loggedIn', False))" 2>/dev/null || echo "false")"
+
+echo "INSTALLED|${CLAUDE_BIN}|${VERSION}|${LOGGED_IN}"
+REMOTESCRIPT
+    )"
+
+    case "$REMOTE_CLAUDE_STATUS" in
+        NOT_INSTALLED)
+            warn "Claude Code is NOT installed on remote."
+            if [[ "$CHECK_ONLY" == true ]]; then
+                return
+            fi
+            if [[ "$DO_INSTALL" == true ]]; then
+                install_remote_claude
+            else
+                die "Claude Code not found on remote. Run with --install to install it."
+            fi
+            ;;
+        INSTALLED*)
+            IFS='|' read -r _ claude_bin claude_ver claude_auth <<< "$REMOTE_CLAUDE_STATUS"
+            ok "Claude Code found: ${claude_bin}"
+            info "  Version: ${claude_ver}"
+            if [[ "$claude_auth" == "True" ]]; then
+                info "  Auth: already logged in (will be renewed)"
+            else
+                info "  Auth: not logged in"
+            fi
+            ;;
+        *)
+            warn "Unexpected response: ${REMOTE_CLAUDE_STATUS}"
+            ;;
+    esac
+}
+
+# --- Step 4: Install Claude Code on remote ---
+install_remote_claude() {
+    info "Installing Claude Code on remote..."
+
+    ssh "$SSH_ALIAS" bash -s <<'REMOTESCRIPT'
+set -e
+
+# Check for npm/node
+if ! command -v npm &>/dev/null; then
+    echo "[INFO] npm not found, trying to install via nvm..."
+
+    # Install nvm if not present
+    if [[ ! -d "$HOME/.nvm" ]]; then
+        curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    fi
+
+    export NVM_DIR="$HOME/.nvm"
+    # shellcheck disable=SC1091
+    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+
+    if ! command -v nvm &>/dev/null; then
+        echo "[ERROR] Failed to setup nvm"
+        exit 1
+    fi
+
+    nvm install --lts
+    nvm use --lts
+fi
+
+echo "[INFO] Node: $(node --version), npm: $(npm --version)"
+
+# Install Claude Code globally
+npm install -g @anthropic-ai/claude-code
+
+# Verify
+if command -v claude &>/dev/null; then
+    echo "[OK] Claude Code installed: $(claude --version)"
+else
+    # Try adding npm global bin to PATH
+    NPM_BIN="$(npm config get prefix)/bin"
+    if [[ -x "${NPM_BIN}/claude" ]]; then
+        echo "[OK] Claude Code installed at ${NPM_BIN}/claude: $("${NPM_BIN}/claude" --version)"
+        echo "[WARN] You may need to add ${NPM_BIN} to your PATH"
+    else
+        echo "[ERROR] Installation completed but claude binary not found"
+        exit 1
+    fi
+fi
+REMOTESCRIPT
+
+    ok "Claude Code installed on remote."
+}
+
+# --- Step 5: Transfer credentials ---
+transfer_credentials() {
+    info "Transferring credentials to remote..."
+
+    # We store credentials using secret-tool if available, otherwise use
+    # a direct file approach that Claude Code can read
+    ssh "$SSH_ALIAS" bash -s -- "$CREDENTIALS" <<'REMOTESCRIPT'
+set -e
+
+CREDS="$1"
+
+# Ensure ~/.claude exists
+mkdir -p "$HOME/.claude"
+
+store_with_secret_tool() {
+    if command -v secret-tool &>/dev/null; then
+        # Check if there's a D-Bus session and secret service running
+        if secret-tool lookup service "Claude Code-credentials" &>/dev/null 2>&1 || \
+           echo "test" | secret-tool store --label="test" service "test-probe" 2>/dev/null; then
+            # Clean up test probe
+            secret-tool clear service "test-probe" 2>/dev/null || true
+
+            echo "$CREDS" | secret-tool store \
+                --label="Claude Code-credentials" \
+                service "Claude Code-credentials" \
+                account "$(whoami)"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+store_with_keyring_daemon() {
+    # Try to start gnome-keyring-daemon if not running
+    if command -v gnome-keyring-daemon &>/dev/null && command -v secret-tool &>/dev/null; then
+        # Check if dbus is available
+        if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+            if command -v dbus-launch &>/dev/null; then
+                eval "$(dbus-launch --sh-syntax)"
+                export DBUS_SESSION_BUS_ADDRESS
+            else
+                return 1
+            fi
+        fi
+
+        # Try starting keyring daemon
+        eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null)" || return 1
+
+        echo "$CREDS" | secret-tool store \
+            --label="Claude Code-credentials" \
+            service "Claude Code-credentials" \
+            account "$(whoami)" 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
+store_with_file() {
+    # Fallback: use keytar's file-based backend
+    # Claude Code (via keytar) on Linux without a keyring falls back to
+    # a file-based encrypted store, but we can also set the credentials
+    # via environment or a direct JSON file that Claude Code checks.
+    #
+    # The most reliable headless approach: write a helper script that
+    # Claude Code can use via apiKeyHelper-like mechanism, or inject
+    # into the credential store directly.
+
+    local cred_dir="$HOME/.claude"
+    local cred_file="${cred_dir}/.credentials.json"
+
+    echo "$CREDS" > "$cred_file"
+    chmod 600 "$cred_file"
+
+    echo "[INFO] Credentials written to ${cred_file} (file-based fallback)"
+    echo "[INFO] If Claude Code doesn't pick these up automatically, you may need to"
+    echo "[INFO] install libsecret and gnome-keyring for full keyring support:"
+    echo "[INFO]   sudo apt install libsecret-1-dev gnome-keyring"
+    return 0
+}
+
+echo "[INFO] Attempting to store credentials on remote..."
+
+if store_with_secret_tool; then
+    echo "[OK] Credentials stored via secret-tool (libsecret)"
+elif store_with_keyring_daemon; then
+    echo "[OK] Credentials stored via gnome-keyring-daemon"
+elif store_with_file; then
+    echo "[OK] Credentials stored via file-based fallback"
+else
+    echo "[ERROR] Failed to store credentials"
+    exit 1
+fi
+REMOTESCRIPT
+
+    ok "Credentials transferred to remote."
+}
+
+# --- Step 6: Verify remote session ---
+verify_remote() {
+    info "Verifying Claude Code session on remote..."
+
+    local result
+    result="$(ssh "$SSH_ALIAS" bash -s <<'REMOTESCRIPT'
+# Find claude binary
+CLAUDE_BIN=""
+for p in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "/usr/local/bin/claude"; do
+    if [[ -x "$p" ]]; then
+        CLAUDE_BIN="$p"
+        break
+    fi
+done
+[[ -z "$CLAUDE_BIN" ]] && CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
+[[ -z "$CLAUDE_BIN" ]] && { echo "CLAUDE_NOT_FOUND"; exit 1; }
+
+# Source nvm if needed
+if [[ ! -x "$CLAUDE_BIN" ]] || ! "$CLAUDE_BIN" --version &>/dev/null; then
+    export NVM_DIR="$HOME/.nvm"
+    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+    CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
+fi
+
+AUTH="$("$CLAUDE_BIN" auth status 2>/dev/null || echo "{}")"
+echo "$AUTH"
+REMOTESCRIPT
+    )" || true
+
+    if echo "$result" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d.get('loggedIn')==True" 2>/dev/null; then
+        ok "Remote session verified! Claude Code is authenticated."
+        echo ""
+        echo -e "${GREEN}Session transfer complete.${NC}"
+        echo -e "You can now SSH to '${SSH_ALIAS}' and use Claude Code."
+    else
+        warn "Could not verify remote session automatically."
+        echo "  Remote response: ${result}"
+        echo ""
+        echo "This may be normal if the remote uses file-based credential storage."
+        echo "Try SSHing to '${SSH_ALIAS}' and running: claude auth status"
+    fi
+}
+
+# ==========================================================
+# Main
+# ==========================================================
+
+echo ""
+echo -e "${BLUE}======================================${NC}"
+echo -e "${BLUE} Claude Code Session Transfer${NC}"
+echo -e "${BLUE}======================================${NC}"
+echo ""
+
+# Step 1: Extract local credentials
+extract_local_credentials
+
+# Step 2: Check SSH
+check_ssh
+
+# Step 3: Check Claude Code on remote
+check_remote_claude
+
+if [[ "$CHECK_ONLY" == true ]]; then
+    echo ""
+    info "Check-only mode. No transfer performed."
+    exit 0
+fi
+
+# Confirm
+if [[ "$FORCE" != true ]]; then
+    echo ""
+    echo -e "${YELLOW}This will transfer your Claude Code OAuth session to '${SSH_ALIAS}'.${NC}"
+    echo -e "${YELLOW}The remote server will be able to use Claude Code with your account.${NC}"
+    read -rp "Continue? [y/N] " confirm
+    case "$confirm" in
+        [yY]|[yY][eE][sS]) ;;
+        *) die "Aborted." ;;
+    esac
+fi
+
+# Step 5: Transfer
+transfer_credentials
+
+# Step 6: Verify
+verify_remote
+
+echo ""
