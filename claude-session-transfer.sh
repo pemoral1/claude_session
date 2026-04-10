@@ -265,97 +265,107 @@ REMOTESCRIPT
     ok "Claude Code installed on remote."
 }
 
+# --- Step 4.5: Setup remote keyring infrastructure ---
+setup_remote_keyring() {
+    info "Setting up credential storage (gnome-keyring) on remote..."
+
+    ssh "$SSH_ALIAS" bash -s <<'REMOTESCRIPT'
+set -e
+
+# Check what's missing
+NEED_INSTALL=()
+command -v secret-tool &>/dev/null || NEED_INSTALL+=(libsecret-tools)
+command -v gnome-keyring-daemon &>/dev/null || NEED_INSTALL+=(gnome-keyring)
+command -v dbus-launch &>/dev/null || NEED_INSTALL+=(dbus-x11)
+
+if [[ ${#NEED_INSTALL[@]} -gt 0 ]]; then
+    echo "[INFO] Installing keyring dependencies: ${NEED_INSTALL[*]}"
+    if command -v apt-get &>/dev/null; then
+        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${NEED_INSTALL[@]}"
+    elif command -v dnf &>/dev/null; then
+        sudo dnf install -y -q "${NEED_INSTALL[@]}"
+    elif command -v yum &>/dev/null; then
+        sudo yum install -y -q "${NEED_INSTALL[@]}"
+    else
+        echo "[ERROR] No supported package manager found (apt-get, dnf, yum)"
+        exit 1
+    fi
+    echo "[OK] Packages installed"
+else
+    echo "[OK] All keyring packages already installed"
+fi
+
+# Ensure keyring data directory exists
+mkdir -p "$HOME/.local/share/keyrings"
+
+# Add D-Bus + gnome-keyring auto-start to .bashrc for future SSH sessions
+MARKER="# claude-session-keyring-autostart"
+if ! grep -q "$MARKER" "$HOME/.bashrc" 2>/dev/null; then
+    cat >> "$HOME/.bashrc" << 'PROFILE'
+
+# claude-session-keyring-autostart
+# Auto-start D-Bus and gnome-keyring for Claude Code credential access
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && command -v dbus-launch >/dev/null 2>&1; then
+    eval $(dbus-launch --sh-syntax)
+fi
+if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    eval $(echo -n "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null) || true
+fi
+PROFILE
+    echo "[OK] Added keyring auto-start to ~/.bashrc"
+else
+    echo "[OK] Keyring auto-start already configured in ~/.bashrc"
+fi
+REMOTESCRIPT
+
+    ok "Remote keyring infrastructure ready."
+}
+
 # --- Step 5: Transfer credentials ---
 transfer_credentials() {
     info "Transferring credentials to remote..."
 
-    # We store credentials using secret-tool if available, otherwise use
-    # a direct file approach that Claude Code can read
+    # Store credentials in gnome-keyring via secret-tool.
+    # We start a temporary D-Bus session and unlock the keyring with an
+    # empty password so secret-tool can write. The keyring data persists
+    # on disk (~/.local/share/keyrings/) and is available in future
+    # sessions as long as dbus + gnome-keyring-daemon are started (which
+    # we configure in .bashrc via setup_remote_keyring).
     ssh "$SSH_ALIAS" bash -s -- "$CREDENTIALS" <<'REMOTESCRIPT'
 set -e
 
 CREDS="$1"
 
-# Ensure ~/.claude exists
-mkdir -p "$HOME/.claude"
+# Start D-Bus session
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+    eval "$(dbus-launch --sh-syntax)"
+    export DBUS_SESSION_BUS_ADDRESS
+fi
 
-store_with_secret_tool() {
-    if command -v secret-tool &>/dev/null; then
-        # Check if there's a D-Bus session and secret service running
-        if secret-tool lookup service "Claude Code-credentials" &>/dev/null 2>&1 || \
-           echo "test" | secret-tool store --label="test" service "test-probe" 2>/dev/null; then
-            # Clean up test probe
-            secret-tool clear service "test-probe" 2>/dev/null || true
-
-            echo "$CREDS" | secret-tool store \
-                --label="Claude Code-credentials" \
-                service "Claude Code-credentials" \
-                account "$(whoami)"
-            return 0
-        fi
-    fi
-    return 1
-}
-
-store_with_keyring_daemon() {
-    # Try to start gnome-keyring-daemon if not running
-    if command -v gnome-keyring-daemon &>/dev/null && command -v secret-tool &>/dev/null; then
-        # Check if dbus is available
-        if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-            if command -v dbus-launch &>/dev/null; then
-                eval "$(dbus-launch --sh-syntax)"
-                export DBUS_SESSION_BUS_ADDRESS
-            else
-                return 1
-            fi
-        fi
-
-        # Try starting keyring daemon
-        eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null)" || return 1
-
-        echo "$CREDS" | secret-tool store \
-            --label="Claude Code-credentials" \
-            service "Claude Code-credentials" \
-            account "$(whoami)" 2>/dev/null
-        return $?
-    fi
-    return 1
-}
-
-store_with_file() {
-    # Fallback: use keytar's file-based backend
-    # Claude Code (via keytar) on Linux without a keyring falls back to
-    # a file-based encrypted store, but we can also set the credentials
-    # via environment or a direct JSON file that Claude Code checks.
-    #
-    # The most reliable headless approach: write a helper script that
-    # Claude Code can use via apiKeyHelper-like mechanism, or inject
-    # into the credential store directly.
-
-    local cred_dir="$HOME/.claude"
-    local cred_file="${cred_dir}/.credentials.json"
-
-    echo "$CREDS" > "$cred_file"
-    chmod 600 "$cred_file"
-
-    echo "[INFO] Credentials written to ${cred_file} (file-based fallback)"
-    echo "[INFO] If Claude Code doesn't pick these up automatically, you may need to"
-    echo "[INFO] install libsecret and gnome-keyring for full keyring support:"
-    echo "[INFO]   sudo apt install libsecret-1-dev gnome-keyring"
-    return 0
-}
-
-echo "[INFO] Attempting to store credentials on remote..."
-
-if store_with_secret_tool; then
-    echo "[OK] Credentials stored via secret-tool (libsecret)"
-elif store_with_keyring_daemon; then
-    echo "[OK] Credentials stored via gnome-keyring-daemon"
-elif store_with_file; then
-    echo "[OK] Credentials stored via file-based fallback"
-else
-    echo "[ERROR] Failed to store credentials"
+# Start and unlock gnome-keyring with empty password
+eval "$(echo -n "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || {
+    echo "[ERROR] Failed to start gnome-keyring-daemon"
     exit 1
+}
+
+# Store credentials via secret-tool
+echo "$CREDS" | secret-tool store \
+    --label="Claude Code-credentials" \
+    service "Claude Code-credentials" \
+    account "$(whoami)" || {
+    echo "[ERROR] Failed to store credentials via secret-tool"
+    exit 1
+}
+
+echo "[OK] Credentials stored in gnome-keyring via secret-tool"
+
+# Verify we can read them back
+STORED="$(secret-tool lookup service "Claude Code-credentials" 2>/dev/null || true)"
+if [[ -n "$STORED" ]]; then
+    echo "[OK] Credential read-back verified"
+else
+    echo "[WARN] Could not read back stored credentials"
 fi
 REMOTESCRIPT
 
@@ -371,6 +381,15 @@ verify_remote() {
 # Source nvm if available (claude may be installed via npm/nvm)
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+
+# Start D-Bus + gnome-keyring (needed for claude to read credentials from keyring)
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v dbus-launch >/dev/null 2>&1; then
+    eval "$(dbus-launch --sh-syntax)"
+    export DBUS_SESSION_BUS_ADDRESS
+fi
+if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    eval "$(echo -n "" | gnome-keyring-daemon --start --unlock --components=secrets 2>/dev/null)" || true
+fi
 
 # Find claude binary
 CLAUDE_BIN=""
@@ -397,7 +416,6 @@ REMOTESCRIPT
         warn "Could not verify remote session automatically."
         echo "  Remote response: ${result}"
         echo ""
-        echo "This may be normal if the remote uses file-based credential storage."
         echo "Try SSHing to '${SSH_ALIAS}' and running: claude auth status"
     fi
 }
@@ -438,6 +456,9 @@ if [[ "$FORCE" != true ]]; then
         *) die "Aborted." ;;
     esac
 fi
+
+# Step 4.5: Setup keyring on remote
+setup_remote_keyring
 
 # Step 5: Transfer
 transfer_credentials
